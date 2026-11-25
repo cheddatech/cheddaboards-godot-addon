@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 This repo is the standalone home of the SDK from v2.2.5 onwards. History for v2.2.4 and earlier lives in the [cheddaboards-godot changelog](https://github.com/cheddatech/CheddaBoards-Godot/blob/main/docs/CHANGELOG.md), where the SDK previously shipped as part of the full template.
 
+## [2.6.0] - Unreleased
+
+Cloud saves. A linked player's game save is kept on CheddaBoards, so it follows them to every device. Minor bump: new public API only, nothing existing changes. Needs the CheddaBoards API with cloud saves (proxy v1.13.0, saves canister v0.2.0) and a game that has cloud saves switched on.
+
+### Added
+- **`save_cloud(slot, data, summary := "", public := false)`** and **`load_cloud(slot)`**, with the signals `cloud_saved(slot, meta)` and `cloud_loaded(slot, data, meta)`. `data` is a Dictionary, Array or String and comes back as the same type. It is sent as JSON and gzipped when that makes it smaller. An empty slot loads as `null`.
+- **Linked accounts only.** Cloud saves need a Google or Apple sign-in; a guest's save already lives on their device. `cloud_saves_available()` says whether the current player can use them, and every call fails fast for guests with `cloud_save_failed` / `cloud_load_failed`.
+- **Two devices never overwrite each other silently.** Each save carries the version this device last loaded or saved. If the cloud copy has moved on, `cloud_conflict(slot, local_meta, cloud_meta)` fires with both summaries so the game can ask "This device: Day 20. Cloud: Day 34. Keep which?", then call `resolve_cloud_conflict(slot, keep_local)`. Saves made while a conflict is unanswered are held, and "keep local" sends the newest one.
+- **Call `save_cloud()` as often as you like.** The SDK sends one write at a time, waits out the game's minimum gap between writes, resends by itself if the server says "too soon", and only ever sends the newest data for a slot.
+- **`list_cloud_saves()`** emits `cloud_saves_listed(saves, limits)`: each slot's version, summary, time and size (no save data), plus the game's limits. **`is_cloud_newer(slot)`** then tells a game at launch whether the cloud holds a save this device hasn't seen.
+- **`delete_cloud_save(slot)`** (`cloud_save_deleted`), **`get_cloud_save_meta(slot)`**, **`get_cloud_limits()`**, **`has_cloud_conflict(slot)`**.
+- **Public slots:** save with `public = true` and anyone can read that slot with **`load_public_save(nickname, slot)`** (`public_save_loaded`), signed in or not. For "visit another player" features. Only in games that allow public slots.
+
+### Notes
+- A cloud saves refusal ("not enabled for this game") never signs the player out. Only a dead session does.
+- `logout()` forgets which cloud versions this device has seen, so the next account's saves are treated as new. A session that merely expires keeps them.
+- JSON has one number type, so whole numbers in a loaded save arrive as floats, the same as any JSON save file in Godot.
+- Smoke: `smoke/run-cloud.sh` (needs `CB_GAME_ID` and `CB_SESSION`, see `smoke/CloudSmoke.gd`).
+
 ## [2.5.0] - 2026-11-25
 
 International display names. Players can show a name in their own language (日本語, 한국어, Кириллица, accented Latin and so on) next to their nickname. Minor bump: new public API only, nothing existing changes. Needs the CheddaBoards API from 25 Nov 2026 (canister v0.18.0, proxy v1.12.0), which is already live.

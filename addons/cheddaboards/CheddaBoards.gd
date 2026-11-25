@@ -334,6 +334,16 @@ signal device_code_approved(nickname: String)
 signal device_code_expired()
 signal device_code_error(reason: String)
 
+# Cloud saves (v2.6.0, linked accounts only)
+signal cloud_saved(slot: int, meta: Dictionary)
+signal cloud_loaded(slot: int, data: Variant, meta: Dictionary)
+signal cloud_saves_listed(saves: Array, limits: Dictionary)
+signal cloud_conflict(slot: int, local_meta: Dictionary, cloud_meta: Dictionary)
+signal cloud_save_failed(slot: int, reason: String)
+signal cloud_load_failed(slot: int, reason: String)
+signal cloud_save_deleted(slot: int)
+signal public_save_loaded(nickname: String, slot: int, data: Variant, meta: Dictionary)
+
 # ============================================================
 # CONFIGURATION
 # ============================================================
@@ -348,7 +358,7 @@ var debug_logging: bool = false
 
 ## HTTP API Configuration
 ## SDK version. Keep in sync with the header changelog.
-const VERSION = "2.5.0"
+const VERSION = "2.6.0"
 const API_BASE_URL = "https://api.cheddaboards.com"
 ## Direct canister reads (public board GETs served by the canister itself
 ## over the IC HTTP gateway). Same response shape as the proxy; used for
@@ -1552,6 +1562,7 @@ func _expire_session() -> void:
 	_display_name = ""
 	_cached_profile = {}
 	_clear_saved_session()
+	_cloud_reset(false)
 	session_expired.emit()
 	logout_success.emit()
 
@@ -1630,6 +1641,7 @@ func logout(fresh_device_id: bool = false) -> void:
 	_auth_type = ""
 	_session_token = ""
 	_clear_saved_session()
+	_cloud_reset(true)
 	cancel_device_code()
 	if fresh_device_id:
 		reset_device_id()
@@ -2576,6 +2588,402 @@ func _on_achievement_batch_completed(code: int, body: PackedByteArray) -> void:
 	_log("Batch achievement sync complete: %d synced" % synced_ids.size())
 	achievements_loaded.emit(synced_ids)
 	_last_batch_ids.clear()
+
+# ============================================================
+# CLOUD SAVES (v2.6.0)
+# ============================================================
+# Per-player game saves kept on CheddaBoards, for players with a linked
+# account (Google / Apple sign-in). A guest's save already lives on their
+# device, so every call here fails fast for guests - check
+# cloud_saves_available() before showing any cloud UI.
+#
+#   CheddaBoards.save_cloud(0, save_dict, "Day 34 · Level 12")
+#   CheddaBoards.load_cloud(0)          -> cloud_loaded(slot, data, meta)
+#   CheddaBoards.list_cloud_saves()     -> cloud_saves_listed(saves, limits)
+#
+# data is a Dictionary, Array or String. It is sent as JSON, gzipped when
+# that makes it smaller, and comes back as the same type.
+#
+# Two devices: every save carries the version this device last loaded or
+# saved. If the cloud copy has moved on, nothing is overwritten and
+# cloud_conflict(slot, local_meta, cloud_meta) fires. Show both summaries,
+# then call resolve_cloud_conflict(slot, keep_local).
+#
+# Saving often is fine: the SDK sends one write at a time, waits out the
+# game's minimum gap between writes, and only ever sends the newest data
+# for a slot. Call save_cloud() whenever your game saves locally.
+
+## Section of CLOUD_PATH is the game ID; keys are "slot_<n>".
+const CLOUD_PATH = "user://cheddaboards_cloud.cfg"
+const CLOUD_MAX_SLOT = 7
+
+var _cloud_known: Dictionary = {}       ## slot -> meta this device last loaded/saved
+var _cloud_known_game: String = ""      ## game ID _cloud_known was read for
+var _cloud_listed: Dictionary = {}      ## slot -> meta from the last list_cloud_saves()
+var _cloud_limits: Dictionary = {}      ## from the last list_cloud_saves()
+var _cloud_pending: Dictionary = {}     ## slot -> newest payload waiting to be sent
+var _cloud_conflicts: Dictionary = {}   ## slot -> {payload, cloud}
+var _cloud_writing: bool = false
+var _cloud_next_write_ms: int = 0
+var _cloud_timer: Timer = null
+
+## True when the current player can use cloud saves at all (linked account).
+## Whether this GAME has cloud saves on is only known after a call:
+## list_cloud_saves() fails with "not enabled" if it doesn't.
+func cloud_saves_available() -> bool:
+	return has_account()
+
+## Save `data` to a slot (0-based). Emits cloud_saved(slot, meta), or
+## cloud_conflict / cloud_save_failed. Safe to call as often as you like.
+func save_cloud(slot: int, data: Variant, summary: String = "", public: bool = false) -> void:
+	var problem := _cloud_precheck(slot)
+	if problem != "":
+		cloud_save_failed.emit.call_deferred(slot, problem)
+		return
+	if not (data is Dictionary or data is Array or data is String):
+		cloud_save_failed.emit.call_deferred(slot, "save_cloud takes a Dictionary, Array or String")
+		return
+	var bytes := _cloud_encode(data)
+	var max_bytes := _safe_int(_cloud_limits.get("maxBytes", 0))
+	if max_bytes > 0 and bytes.size() > max_bytes:
+		cloud_save_failed.emit.call_deferred(slot, "Save too large: %d bytes, limit %d" % [bytes.size(), max_bytes])
+		return
+	var payload := {
+		"data": Marshalls.raw_to_base64(bytes),
+		"summary": summary,
+		"public": public,
+		"bytes": bytes.size(),
+	}
+	# An unanswered conflict on this slot: don't keep re-sending (it would
+	# conflict again). Hold the newest data so "keep local" sends that.
+	if _cloud_conflicts.has(slot):
+		_cloud_conflicts[slot]["payload"] = payload
+		_log("Cloud save for slot %d held: conflict not resolved yet" % slot)
+		return
+	_cloud_pending[slot] = payload
+	_cloud_pump()
+
+## Load a slot. Emits cloud_loaded(slot, data, meta). An empty slot gives
+## data = null and meta = {}. Loading also settles a conflict on that slot
+## in the cloud copy's favour.
+func load_cloud(slot: int) -> void:
+	var problem := _cloud_precheck(slot)
+	if problem != "":
+		cloud_load_failed.emit.call_deferred(slot, problem)
+		return
+	_cloud_request(HTTPClient.METHOD_GET, "/saves/%d" % slot, {}, true,
+		func(ok: bool, code: int, res: Dictionary, _retry: int) -> void:
+			if code == 404:
+				_cloud_forget(slot)
+				cloud_loaded.emit(slot, null, {})
+				return
+			if not ok or code != 200:
+				cloud_load_failed.emit(slot, _cloud_fail_reason(ok, code, res))
+				return
+			var d: Dictionary = res.get("data", {})
+			var meta := _cloud_meta(d)
+			var value: Variant = _cloud_decode(str(d.get("data", "")))
+			if value == null:
+				cloud_load_failed.emit(slot, "Could not read the cloud save")
+				return
+			_cloud_pending.erase(slot)
+			_cloud_conflicts.erase(slot)
+			_cloud_remember(slot, meta)
+			cloud_loaded.emit(slot, value, meta)
+	)
+
+## List this player's slots (no save data) and the game's limits.
+## Emits cloud_saves_listed(saves, limits). Use is_cloud_newer(slot) afterwards.
+func list_cloud_saves() -> void:
+	var problem := _cloud_precheck(0)
+	if problem != "":
+		cloud_load_failed.emit.call_deferred(-1, problem)
+		return
+	_cloud_request(HTTPClient.METHOD_GET, "/saves", {}, true,
+		func(ok: bool, code: int, res: Dictionary, _retry: int) -> void:
+			if not ok or code != 200:
+				cloud_load_failed.emit(-1, _cloud_fail_reason(ok, code, res))
+				return
+			var d: Dictionary = res.get("data", {})
+			_cloud_limits = d.get("limits", {})
+			_cloud_listed = {}
+			var saves: Array = []
+			for raw in d.get("saves", []):
+				var meta := _cloud_meta(raw)
+				_cloud_listed[_safe_int(meta.get("slot", 0))] = meta
+				saves.append(meta)
+			cloud_saves_listed.emit(saves, _cloud_limits)
+	)
+
+## Delete a slot in the cloud. Emits cloud_save_deleted(slot).
+func delete_cloud_save(slot: int) -> void:
+	var problem := _cloud_precheck(slot)
+	if problem != "":
+		cloud_save_failed.emit.call_deferred(slot, problem)
+		return
+	_cloud_pending.erase(slot)
+	_cloud_conflicts.erase(slot)
+	_cloud_request(HTTPClient.METHOD_DELETE, "/saves/%d" % slot, {}, true,
+		func(ok: bool, code: int, res: Dictionary, _retry: int) -> void:
+			if not ok or code != 200:
+				cloud_save_failed.emit(slot, _cloud_fail_reason(ok, code, res))
+				return
+			_cloud_forget(slot)
+			_cloud_listed.erase(slot)
+			cloud_save_deleted.emit(slot)
+	)
+
+## Load another player's PUBLIC slot by nickname (visiting). Works for any
+## player, signed in or not. Emits public_save_loaded(nickname, slot, data, meta)
+## or cloud_load_failed(slot, reason).
+func load_public_save(nickname: String, slot: int, for_game_id: String = "") -> void:
+	var gid := for_game_id if for_game_id != "" else game_id
+	if gid.is_empty() or nickname.is_empty() or slot < 0 or slot > CLOUD_MAX_SLOT:
+		cloud_load_failed.emit.call_deferred(slot, "Missing game ID, nickname or slot")
+		return
+	_cloud_request(HTTPClient.METHOD_GET, "/games/%s/saves/public/%s/%d" % [gid.uri_encode(), nickname.uri_encode(), slot], {}, false,
+		func(ok: bool, code: int, res: Dictionary, _retry: int) -> void:
+			if not ok or code != 200:
+				cloud_load_failed.emit(slot, _cloud_fail_reason(ok, code, res))
+				return
+			var d: Dictionary = res.get("data", {})
+			var value: Variant = _cloud_decode(str(d.get("data", "")))
+			if value == null:
+				cloud_load_failed.emit(slot, "Could not read the public save")
+				return
+			public_save_loaded.emit(nickname, slot, value, _cloud_meta(d))
+	)
+
+## Answer a cloud_conflict. keep_local = true overwrites the cloud copy with
+## this device's newest save; false loads the cloud copy (cloud_loaded fires).
+func resolve_cloud_conflict(slot: int, keep_local: bool) -> void:
+	if not _cloud_conflicts.has(slot):
+		return
+	var c: Dictionary = _cloud_conflicts[slot]
+	_cloud_conflicts.erase(slot)
+	if not keep_local:
+		load_cloud(slot)
+		return
+	var payload: Dictionary = c["payload"]
+	payload["expected"] = _safe_int((c["cloud"] as Dictionary).get("version", 0))
+	_cloud_pending[slot] = payload
+	_cloud_pump()
+
+func has_cloud_conflict(slot: int) -> bool:
+	return _cloud_conflicts.has(slot)
+
+## After list_cloud_saves(): is the cloud copy of this slot one this device
+## hasn't seen (saved from another device, or this is a new device)?
+func is_cloud_newer(slot: int) -> bool:
+	if not _cloud_listed.has(slot):
+		return false
+	_cloud_load_known()
+	var known := _safe_int((_cloud_known.get(slot, {}) as Dictionary).get("version", 0))
+	return _safe_int((_cloud_listed[slot] as Dictionary).get("version", 0)) != known
+
+## What this device last loaded or saved for a slot: {slot, version,
+## updatedAtMs, summary, public, bytes}, or {} if nothing yet.
+func get_cloud_save_meta(slot: int) -> Dictionary:
+	_cloud_load_known()
+	return (_cloud_known.get(slot, {}) as Dictionary).duplicate()
+
+## The game's limits from the last list_cloud_saves(): {maxSlots, maxBytes,
+## minWriteGapSecs, publicAllowed, readOnly}, or {} before the first list.
+func get_cloud_limits() -> Dictionary:
+	return _cloud_limits.duplicate()
+
+# ---- internals ----
+
+func _cloud_precheck(slot: int) -> String:
+	if slot < 0 or slot > CLOUD_MAX_SLOT:
+		return "Invalid slot: use 0 to %d" % CLOUD_MAX_SLOT
+	if game_id.is_empty():
+		return "Game ID not set"
+	if not has_account():
+		return "Cloud saves need a linked account"
+	return ""
+
+## One write at a time, never inside the game's write gap, newest data only.
+func _cloud_pump() -> void:
+	if _cloud_writing or _cloud_pending.is_empty():
+		return
+	var now := Time.get_ticks_msec()
+	if now < _cloud_next_write_ms:
+		_cloud_arm_timer((_cloud_next_write_ms - now) / 1000.0 + 0.05)
+		return
+	var slots := _cloud_pending.keys()
+	slots.sort()
+	var slot: int = slots[0]
+	var payload: Dictionary = _cloud_pending[slot]
+	_cloud_pending.erase(slot)
+	_cloud_load_known()
+	var expected := _safe_int(payload.get("expected", (_cloud_known.get(slot, {}) as Dictionary).get("version", 0)))
+	var body := {
+		"data": payload["data"],
+		"expectedVersion": expected,
+		"summary": payload["summary"],
+		"public": payload["public"],
+	}
+	_cloud_writing = true
+	_log("Cloud save slot %d: %d bytes, expecting version %d" % [slot, _safe_int(payload["bytes"]), expected])
+	_cloud_request(HTTPClient.METHOD_PUT, "/saves/%d" % slot, body, true,
+		func(ok: bool, code: int, res: Dictionary, retry: int) -> void:
+			_cloud_writing = false
+			var gap_ms := _safe_int(_cloud_limits.get("minWriteGapSecs", 0)) * 1000
+			if ok and code == 200:
+				var meta := _cloud_meta(res.get("data", {}))
+				_cloud_remember(slot, meta)
+				_cloud_next_write_ms = Time.get_ticks_msec() + gap_ms
+				cloud_saved.emit(slot, meta)
+			elif ok and code == 409:
+				var cloud := _cloud_meta(res.get("cloud", {})) if res.get("cloud") is Dictionary else {}
+				# Newer data may have arrived while this was in flight.
+				var newest: Dictionary = _cloud_pending.get(slot, payload)
+				_cloud_pending.erase(slot)
+				newest.erase("expected")
+				_cloud_conflicts[slot] = {"payload": newest, "cloud": cloud}
+				var local := get_cloud_save_meta(slot)
+				local["summary"] = str(newest.get("summary", ""))
+				cloud_conflict.emit(slot, local, cloud)
+			elif ok and code == 429:
+				# Too soon: keep the data and go again after the wait.
+				if not _cloud_pending.has(slot):
+					_cloud_pending[slot] = payload
+				_cloud_next_write_ms = Time.get_ticks_msec() + maxi(retry, 1) * 1000
+				_log("Cloud save slot %d: server asked to wait %ds" % [slot, maxi(retry, 1)])
+			else:
+				cloud_save_failed.emit(slot, _cloud_fail_reason(ok, code, res))
+			_cloud_pump()
+	)
+
+func _cloud_arm_timer(seconds: float) -> void:
+	if _cloud_timer == null:
+		_cloud_timer = Timer.new()
+		_cloud_timer.one_shot = true
+		_cloud_timer.process_mode = Node.PROCESS_MODE_ALWAYS
+		_cloud_timer.timeout.connect(_cloud_pump)
+		add_child(_cloud_timer)
+	if _cloud_timer.is_stopped():
+		_cloud_timer.start(maxf(seconds, 0.05))
+
+## Own HTTPRequest per call, outside the main queue: a cloud 403 ("not
+## enabled for this game") must not be read as a dead session the way the
+## main handler reads 403s. on_done(ok, http_code, json, retry_after_secs).
+func _cloud_request(method: int, path: String, body: Dictionary, with_auth: bool, on_done: Callable) -> void:
+	var http := HTTPRequest.new()
+	add_child(http)
+	http.process_mode = Node.PROCESS_MODE_ALWAYS
+	http.timeout = 30.0
+	var headers: PackedStringArray = _build_headers("cloud_save") if with_auth else PackedStringArray(["Content-Type: application/json"])
+	http.request_completed.connect(
+		func(result: int, code: int, resp_headers: PackedStringArray, resp_body: PackedByteArray) -> void:
+			http.queue_free()
+			var parsed: Dictionary = {}
+			var retry := 0
+			if result == HTTPRequest.RESULT_SUCCESS:
+				var j := JSON.new()
+				if j.parse(resp_body.get_string_from_utf8()) == OK and j.data is Dictionary:
+					parsed = j.data
+				for h in resp_headers:
+					if h.to_lower().begins_with("retry-after:"):
+						retry = int(h.substr(12).strip_edges())
+			# Only a 401 means the session itself is dead.
+			if code == 401 and with_auth and not _session_token.is_empty():
+				_expire_session()
+			on_done.call(result == HTTPRequest.RESULT_SUCCESS, code, parsed, retry)
+	)
+	var err := http.request(API_BASE_URL + path, headers, method, JSON.stringify(body) if not body.is_empty() else "")
+	if err != OK:
+		http.queue_free()
+		on_done.call_deferred(false, 0, {}, 0)
+
+func _cloud_fail_reason(ok: bool, code: int, res: Dictionary) -> String:
+	if not ok:
+		return "Network error"
+	return str(res.get("error", "HTTP %d" % code))
+
+## JSON numbers arrive as floats; hand games clean ints.
+func _cloud_meta(raw: Variant) -> Dictionary:
+	if not (raw is Dictionary):
+		return {}
+	return {
+		"slot": _safe_int(raw.get("slot", 0)),
+		"version": _safe_int(raw.get("version", 0)),
+		"updatedAtMs": _safe_int(raw.get("updatedAtMs", 0)),
+		"summary": str(raw.get("summary", "")),
+		"public": bool(raw.get("public", false)),
+		"bytes": _safe_int(raw.get("bytes", 0)),
+	}
+
+func _cloud_encode(data: Variant) -> PackedByteArray:
+	var text: String = data if data is String else JSON.stringify(data)
+	var raw := text.to_utf8_buffer()
+	var gz := raw.compress(FileAccess.COMPRESSION_GZIP)
+	return gz if gz.size() > 0 and gz.size() < raw.size() else raw
+
+## Returns a Dictionary / Array when the save was one, else the String.
+## null if the bytes can't be read at all.
+func _cloud_decode(b64: String) -> Variant:
+	if b64.is_empty():
+		return null
+	var bytes := Marshalls.base64_to_raw(b64)
+	if bytes.size() >= 2 and bytes[0] == 0x1f and bytes[1] == 0x8b:
+		bytes = bytes.decompress_dynamic(-1, FileAccess.COMPRESSION_GZIP)
+		if bytes.is_empty():
+			return null
+	var text := bytes.get_string_from_utf8()
+	var j := JSON.new()
+	if j.parse(text) == OK and (j.data is Dictionary or j.data is Array):
+		return j.data
+	return text
+
+func _cloud_load_known() -> void:
+	if _cloud_known_game == game_id:
+		return
+	_cloud_known = {}
+	_cloud_known_game = game_id
+	var cfg := ConfigFile.new()
+	if cfg.load(CLOUD_PATH) != OK or not cfg.has_section(game_id):
+		return
+	for key in cfg.get_section_keys(game_id):
+		var v: Variant = cfg.get_value(game_id, key, {})
+		if key.begins_with("slot_") and v is Dictionary:
+			_cloud_known[int(key.trim_prefix("slot_"))] = v
+
+func _cloud_remember(slot: int, meta: Dictionary) -> void:
+	_cloud_load_known()
+	_cloud_known[slot] = meta
+	_cloud_store_known()
+
+func _cloud_forget(slot: int) -> void:
+	_cloud_load_known()
+	_cloud_known.erase(slot)
+	_cloud_store_known()
+
+func _cloud_store_known() -> void:
+	var cfg := ConfigFile.new()
+	cfg.load(CLOUD_PATH)
+	if cfg.has_section(game_id):
+		cfg.erase_section(game_id)
+	for slot in _cloud_known:
+		cfg.set_value(game_id, "slot_%d" % slot, _cloud_known[slot])
+	cfg.save(CLOUD_PATH)
+
+## forget_versions = true on an explicit logout (the next sign-in may be a
+## different account, so its saves must look new to this device). A session
+## that merely expired keeps them: same player, same device.
+func _cloud_reset(forget_versions: bool) -> void:
+	_cloud_pending.clear()
+	_cloud_conflicts.clear()
+	_cloud_listed.clear()
+	_cloud_limits = {}
+	if forget_versions:
+		_cloud_known = {}
+		_cloud_known_game = ""
+		if FileAccess.file_exists(CLOUD_PATH):
+			var dir := DirAccess.open("user://")
+			if dir:
+				dir.remove(CLOUD_PATH.trim_prefix("user://"))
 
 # ============================================================
 # BACKWARDS COMPATIBILITY ALIASES (legacy SDK method names)
