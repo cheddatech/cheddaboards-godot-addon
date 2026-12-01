@@ -1,4 +1,4 @@
-# CheddaBoards.gd v2.5.0
+# CheddaBoards.gd v2.6.0
 # CheddaBoards integration for Godot 4.x
 # https://github.com/cheddatech/CheddaBoards-Godot
 # https://cheddaboards.com
@@ -8,6 +8,48 @@
 # - Social login (Google, Apple, II): Device Code Auth flow
 #   Player authenticates on their phone at cheddaboards.com/link
 # - Score submissions, play sessions, achievements: all via HTTP API
+# v2.6.0 (minor bump: adds public API, no behaviour changes for games that
+# don't use it):
+#   - Cloud saves. A player with a linked account (Google / Apple sign-in)
+#     can keep their game save on CheddaBoards and pick it up on another
+#     device. Guests are not included: their save already lives on their
+#     device, and every cloud call fails fast for them. The developer has
+#     to switch cloud saves on for the game.
+#   - New save_cloud(slot, data, summary, public), load_cloud(slot),
+#     list_cloud_saves() and delete_cloud_save(slot), with cloud_saved,
+#     cloud_loaded, cloud_saves_listed, cloud_save_deleted, cloud_save_failed
+#     and cloud_load_failed. data is a Dictionary, Array or String; it is
+#     sent as JSON (gzipped when smaller) and comes back as the same type.
+#   - Two devices: every save carries the version this device last loaded
+#     or saved. If the cloud copy has moved on, nothing is overwritten and
+#     cloud_conflict(slot, local_meta, cloud_meta) fires. Answer it with
+#     resolve_cloud_conflict(slot, keep_local). has_cloud_conflict(slot)
+#     and is_cloud_newer(slot) let a game check before it asks the player.
+#   - Saving often is fine: the SDK sends one write at a time, waits out the
+#     game's minimum gap between writes, and only sends the newest data.
+#   - Public slots: save_cloud(..., true) makes a slot readable by anyone,
+#     and load_public_save(nickname, slot) reads another player's (emits
+#     public_save_loaded). Works signed in or not.
+#   - Helpers: cloud_saves_available(), get_cloud_save_meta(slot),
+#     get_cloud_limits().
+#   - logout() forgets which cloud versions this device has seen (the next
+#     sign-in may be a different account). An expired session keeps them.
+#   - Cloud saves are a Pro feature for now and are switched on per game by
+#     CheddaBoards (request it from the developer dashboard). Until a game
+#     is switched on, list_cloud_saves() fails with "not enabled".
+#   - Display names are standard. They used to need "International names"
+#     turned on per game in the dashboard; that switch is gone. Every player
+#     can set a display name, in any language, in every game, and every
+#     board entry now carries "displayName" (the display name if the player
+#     has one, otherwise their nickname), so get_entry_name(entry) is the
+#     one call a leaderboard row needs.
+#   - New get_shown_name(): the signed-in player's display name if they have
+#     one, otherwise their nickname. Use it wherever you show "who am I".
+#   - international_names is kept so existing games compile, but it is now
+#     always true. You no longer need get_game_info() before showing a
+#     display name box. Fonts are still yours to supply: Godot's default
+#     font has no Japanese, Chinese or Korean glyphs.
+#   - debug_status() prints the real SDK version (it said v2.2.0).
 # v2.5.0 (minor bump: adds public API, no behaviour changes):
 #   - International display names. A player can have a display name in any
 #     language (日本語, 한국어, Кириллица, accented Latin...) alongside their
@@ -317,7 +359,7 @@ signal achievements_loaded(achievements: Array)
 
 # --- HTTP API ---
 signal request_failed(endpoint: String, error: String)
-## v2.5.0: GET /game answered (also sets international_names).
+## v2.5.0: GET /game answered.
 signal game_info_loaded(info: Dictionary)
 
 # --- Play Sessions (Time Validation) ---
@@ -387,9 +429,10 @@ var api_key: String = "": set = set_api_key
 var game_id: String = ""
 var _game_id_from_key: bool = false   ## game_id came from the key, not set_game_id()
 var _player_id: String = ""
-## v2.5.0: true when this game has "International names" turned on in the
-## dashboard. Filled by get_game_info(); false until then.
-var international_names: bool = false
+## Deprecated, always true. Display names are standard since v2.6.0 (they
+## used to need a per-game "International names" switch). Kept so games that
+## check it before showing a display name box keep working unchanged.
+var international_names: bool = true
 var _session_token: String = ""  ## For OAuth session-based auth
 var _play_session_token: String = ""  ## For time validation
 
@@ -872,7 +915,8 @@ func _emit_http_success(data) -> void:
 		
 		"game_info", "game_stats":
 			if typeof(data) == TYPE_DICTIONARY:
-				international_names = data.get("internationalNames", false) == true
+				# international_names stays true: display names are standard and
+				# no longer depend on anything in the game info.
 				game_info_loaded.emit(data)
 			_log("API response: %s" % str(data))
 		
@@ -1219,7 +1263,7 @@ func _update_cached_profile(profile: Dictionary) -> void:
 		play_count = _safe_int(profile.get("playCount", profile.get("plays", 0)))
 	
 	_nickname = nickname
-	# v2.5.0: only present when the game has International names on.
+	# The player's own display name; null when they haven't set one.
 	var dn_raw = profile.get("displayName", null)
 	_display_name = "" if dn_raw == null else str(dn_raw)
 	profile_loaded.emit(nickname, score, streak, achievements, play_count)
@@ -1733,13 +1777,19 @@ func change_nickname(new_nickname: String = "") -> void:
 		nickname_error.emit("Not authenticated")
 
 # ============================================================
-# PUBLIC API - DISPLAY NAMES (v2.5.0)
+# PUBLIC API - DISPLAY NAMES (v2.5.0, standard since v2.6.0)
 # ============================================================
-# A display name is an optional second name in any language. It only works
-# in games with "International names" turned on in the dashboard, and only
-# shows on boards there. Your UI needs a font with the characters players
-# will type (Godot's default font has no Japanese/Chinese/Korean glyphs):
-# add a fallback such as Noto Sans CJK to your theme font.
+# The display name is the name players see: any language, 2-16 characters,
+# doesn't have to be unique. It works in every game with nothing to switch
+# on. The nickname stays underneath as the player's unique handle (ASCII,
+# 3-16); new players get one made for them, like SwiftOtter42.
+#
+# Show names with get_entry_name(entry) on boards and get_shown_name() for
+# the signed-in player, and you never need to think about which is which.
+#
+# Your UI needs a font with the characters players will type (Godot's
+# default font has no Japanese/Chinese/Korean glyphs): add a fallback such
+# as Noto Sans CJK to your theme font.
 #
 #   CheddaBoards.display_name_changed.connect(func(dn): $NameLabel.text = dn)
 #   CheddaBoards.display_name_error.connect(func(why): $Error.text = why)
@@ -1775,15 +1825,24 @@ func set_display_name(display_name: String) -> void:
 func clear_display_name() -> void:
 	set_display_name("")
 
-## The player's own display name, "" if they have none (or the game hasn't
-## turned on International names). Filled by the profile and by
-## display_name_changed.
+## The player's own display name, "" if they haven't set one. Filled by the
+## profile and by display_name_changed.
 func get_display_name() -> String:
 	return _display_name
+
+## The name to show for the signed-in player: their display name if they
+## have one, otherwise their nickname. "" means an unnamed guest (show
+## "Guest"). v2.6.0.
+func get_shown_name() -> String:
+	if _display_name != "":
+		return _display_name
+	return get_nickname()
 
 ## The name to show for a board entry (from scoreboard_loaded,
 ## archived_scoreboard_loaded or leaderboard_loaded): the display name when
 ## the entry has one, otherwise the nickname. "" means an unnamed guest.
+## The server now fills "displayName" on every entry, so this is usually
+## just that field; the nickname fallback covers older cached data.
 func get_entry_name(entry: Dictionary) -> String:
 	var dn = entry.get("displayName", null)
 	if dn != null and str(dn) != "":
@@ -2597,6 +2656,9 @@ func _on_achievement_batch_completed(code: int, body: PackedByteArray) -> void:
 # device, so every call here fails fast for guests - check
 # cloud_saves_available() before showing any cloud UI.
 #
+# Cloud saves are a Pro feature for now and are switched on per game by
+# CheddaBoards: request it from your game's card in the developer dashboard.
+#
 #   CheddaBoards.save_cloud(0, save_dict, "Day 34 · Level 12")
 #   CheddaBoards.load_cloud(0)          -> cloud_loaded(slot, data, meta)
 #   CheddaBoards.list_cloud_saves()     -> cloud_saves_listed(saves, limits)
@@ -3086,7 +3148,7 @@ func health_check() -> void:
 func debug_status() -> void:
 	print("")
 	print("╔══════════════════════════════════════════════╗")
-	print("║        CheddaBoards Debug Status v2.2.0      ║")
+	print("║        CheddaBoards Debug Status v%s      ║" % VERSION)
 	print("╠══════════════════════════════════════════════╣")
 	print("║ Configuration                                ║")
 	print("║  - Platform:         %s" % OS.get_name().rpad(24) + "║")
@@ -3104,7 +3166,6 @@ func debug_status() -> void:
 	print("║ Profile                                      ║")
 	print("║  - Nickname:         %s" % get_nickname().rpad(24) + "║")
 	print("║  - Display Name:     %s" % get_display_name().left(20).rpad(24) + "║")
-	print("║  - Intl Names:       %s" % str(international_names).rpad(24) + "║")
 	print("║  - High Score:       %s" % str(get_high_score()).rpad(24) + "║")
 	print("║  - Best Streak:      %s" % str(get_best_streak()).rpad(24) + "║")
 	print("║  - Play Count:       %s" % str(get_play_count()).rpad(24) + "║")
