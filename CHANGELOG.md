@@ -6,9 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 This repo is the standalone home of the SDK from v2.2.5 onwards. History for v2.2.4 and earlier lives in the [cheddaboards-godot changelog](https://github.com/cheddatech/CheddaBoards-Godot/blob/main/docs/CHANGELOG.md), where the SDK previously shipped as part of the full template.
 
-## [2.6.0] - Unreleased
+## [2.6.2] - 2026-12-02
 
-Cloud saves. A linked player's game save is kept on CheddaBoards, so it follows them to every device. Minor bump: new public API only, nothing existing changes. Needs the CheddaBoards API with cloud saves (proxy v1.13.0, saves canister v0.2.0) and a game that has cloud saves switched on.
+Comments and docs only. No code changes besides the version number.
+
+### Changed
+- **Cloud saves are in early access, not a paid feature.** They are switched on per developer for now and are planned to open to all games, for players with a linked account. To get them for your games, email info@cheddaboards.com. 2.6.1's comments called them a Pro feature.
+
+## [2.6.1] - 2026-12-02
+
+Comments and docs only. No code changes besides the version number.
+
+### Changed
+- **Nothing to switch on per game.** Once a developer has cloud saves, they work for every game that developer owns, and a Cloud Saves tab in the developer dashboard shows each game's limits. 2.6.0's comments said to request them per game.
+- **A board entry carries `displayName` only when the player has set a display name.** 2.6.0's comments said every entry carries it. `get_entry_name(entry)` already handles both cases, so leaderboard code doesn't change.
+
+## [2.6.0] - 2026-12-01
+
+Cloud saves, and display names for everyone. A linked player's game save is kept on CheddaBoards, so it follows them to every device, and every player can now set a display name in any language with nothing to turn on. Minor bump: new public API only, nothing existing changes. Cloud saves are in early access.
 
 ### Added
 - **`save_cloud(slot, data, summary := "", public := false)`** and **`load_cloud(slot)`**, with the signals `cloud_saved(slot, meta)` and `cloud_loaded(slot, data, meta)`. `data` is a Dictionary, Array or String and comes back as the same type. It is sent as JSON and gzipped when that makes it smaller. An empty slot loads as `null`.
@@ -18,8 +33,18 @@ Cloud saves. A linked player's game save is kept on CheddaBoards, so it follows 
 - **`list_cloud_saves()`** emits `cloud_saves_listed(saves, limits)`: each slot's version, summary, time and size (no save data), plus the game's limits. **`is_cloud_newer(slot)`** then tells a game at launch whether the cloud holds a save this device hasn't seen.
 - **`delete_cloud_save(slot)`** (`cloud_save_deleted`), **`get_cloud_save_meta(slot)`**, **`get_cloud_limits()`**, **`has_cloud_conflict(slot)`**.
 - **Public slots:** save with `public = true` and anyone can read that slot with **`load_public_save(nickname, slot)`** (`public_save_loaded`), signed in or not. For "visit another player" features. Only in games that allow public slots.
+- **`get_shown_name()`** returns the signed-in player's display name if they have one and their nickname otherwise (`""` for an unnamed guest). Use it wherever a game shows "who am I".
+
+### Changed
+- **Display names are standard.** They used to need **International names** turned on per game in the dashboard; that switch is gone. Every player can set a display name, in any language, in every game. `set_display_name()`, `get_display_name()` and `get_entry_name(entry)` work as before.
+- **`international_names` is always `true`.** It is kept so games that check it before showing a display-name box keep working unchanged, and `get_game_info()` is no longer needed first. Fonts are still yours to supply: see the 2.5.0 notes.
+- **New players who never pick a name get a handle like `SwiftOtter42`** instead of `Player_1234`. This is a server change; existing names are untouched.
+
+### Fixed
+- `debug_status()` printed "v2.2.0" whatever the SDK version. It now prints the real one.
 
 ### Notes
+- Cloud saves are in early access: switched on per developer for now (email info@cheddaboards.com). For a game without them every cloud call fails with "not enabled for this game".
 - A cloud saves refusal ("not enabled for this game") never signs the player out. Only a dead session does.
 - `logout()` forgets which cloud versions this device has seen, so the next account's saves are treated as new. A session that merely expires keeps them.
 - JSON has one number type, so whole numbers in a loaded save arrive as floats, the same as any JSON save file in Godot.
