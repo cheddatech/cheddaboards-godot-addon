@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 This repo is the standalone home of the SDK from v2.2.5 onwards. History for v2.2.4 and earlier lives in the [cheddaboards-godot changelog](https://github.com/cheddatech/CheddaBoards-Godot/blob/main/docs/CHANGELOG.md), where the SDK previously shipped as part of the full template.
 
+## [2.6.3] - 2026-12-21
+
+One fix to account linking. Patch bump: no API changes.
+
+### Fixed
+- **Linking a guest to an existing account could rename that account to the guest's name.** A guest who picks a name before they exist on the server has it held locally until their first score lands. If they linked to an account that already existed before that happened, the held name was still waiting, and the next profile load sent it as a rename of the linked account. The held name is now dropped when the link is approved, so an existing account keeps its own name. A new account created by the link still takes the guest's name, as before. Most likely to be hit by a player who links before finishing their first run.
+
 ## [2.6.2] - 2026-12-02
 
 Comments and docs only. No code changes besides the version number.

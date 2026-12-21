@@ -1,4 +1,4 @@
-# CheddaBoards.gd v2.6.2
+# CheddaBoards.gd v2.6.3
 # CheddaBoards integration for Godot 4.x
 # https://github.com/cheddatech/CheddaBoards-Godot
 # https://cheddaboards.com
@@ -8,6 +8,12 @@
 # - Social login (Google, Apple, II): Device Code Auth flow
 #   Player authenticates on their phone at cheddaboards.com/link
 # - Score submissions, play sessions, achievements: all via HTTP API
+# v2.6.3:
+#   - FIX: linking a guest to an account that already existed renamed that
+#     account to the guest's name, when the guest had picked a name but not
+#     yet had a score land. The pending guest name is now dropped when the
+#     link is approved, so an existing account keeps its own name. A new
+#     account created by the link still takes the guest's name, as before.
 # v2.6.2 (comments and docs only, no code changes besides the version):
 #   - Cloud saves are in early access, not a paid feature. They are switched
 #     on per developer for now and are planned to open to all games, for
@@ -412,7 +418,7 @@ var debug_logging: bool = false
 
 ## HTTP API Configuration
 ## SDK version. Keep in sync with the header changelog.
-const VERSION = "2.6.2"
+const VERSION = "2.6.3"
 const API_BASE_URL = "https://api.cheddaboards.com"
 ## Direct canister reads (public board GETs served by the canister itself
 ## over the IC HTTP gateway). Same response shape as the proxy; used for
@@ -2113,6 +2119,17 @@ func _handle_device_code_poll_response(result: int, response_code: int, body: Pa
 			_pending_nickname_restore = _nickname
 			_log("New account created at link time - will restore anon nickname '%s' after migration" % _nickname)
 		
+		# The guest's name must not follow them into an account that already
+		# has one. A name set before the guest existed on the backend sits in
+		# _pending_server_nickname waiting to be pushed; left in place, the
+		# next profile load would send it as a rename of the LINKED account.
+		# (A brand-new account still gets the guest's name, through
+		# _pending_nickname_restore above.)
+		_pending_server_nickname = ""
+		_pending_rename_attempts = 0
+		_nickname_just_changed = false
+		_player_exists_on_backend = true
+
 		# Set session state
 		_session_token = session_id
 		_nickname = nickname
